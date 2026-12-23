@@ -12,7 +12,9 @@ In practice, the coordinator node acts as a virtual message relay node between C
 
 ![coordinator message clock](img/coordinator_message_clock.png)
 
-When sending a message, a Concord node obtains the latest logical clock from the coordinator node and uses it to timestamp the message. When a Concord node receives or retrieves a message from a coordinator node, it updates its own logical clock with the logical clock included in the message.
+A Concord node reads the new messages and posts its own messages in one transaction. It timestamps its messages with the numbers that follow the latest logical clock in the message box, so the logical clock of every message is unique. After the transaction is committed, the node sets its own logical clock to the latest logical clock that it has read or posted, and the next transaction only reads the messages above it. If the commit fails, the node logical clock does not change, and the node reads and posts the same messages again in the next transaction. Messages are therefore delivered at least once, and observers should be idempotent.
+
+The coordinator store must not commit two transactions which have read the same messages and then posted different ones. It can run the transactions one at a time, or reject a commit when another transaction has changed the scanned range.
 
 # Message Object
 

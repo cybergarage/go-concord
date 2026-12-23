@@ -50,17 +50,17 @@ func NewNodeWith(obj *NodeObject) (cluster.Node, error) {
 
 // NewNodeScanKey returns a new scan node key to get all node states.
 func NewNodeScanKey() document.Key {
-	return document.NewKeyWith(document.StateObjectKeyHeader[:], byte(NodeState))
+	return NewStateKeyWith(NodeState)
 }
 
 // NewClusterScanKeyWith returns a new scan node key to get all node states with the specified cluster.
 func NewClusterScanKeyWith(cluster string) document.Key {
-	return document.NewKeyWith(document.StateObjectKeyHeader[:], byte(NodeState), cluster)
+	return NewStateKeyWith(NodeState, cluster)
 }
 
 // NewNodeKeyWith returns a new node key with the specified node.
 func NewNodeKeyWith(node cluster.Node) document.Key {
-	return document.NewKeyWith(document.StateObjectKeyHeader[:], byte(NodeState), node.Cluster(), node.ID().String())
+	return NewStateKeyWith(NodeState, node.Cluster(), node.ID().String())
 }
 
 // NewNodeObject returns a new node object.

@@ -23,7 +23,7 @@ type StateType uint8
 
 const (
 	// NodeState represents a node state type.
-	NodeState StateType = 1
+	NodeState StateType = 'N'
 )
 
 // String returns a string representation of the state type.
@@ -38,8 +38,7 @@ func (t StateType) String() string {
 
 // NewStateKeyWith returns a new state key.
 func NewStateKeyWith(t StateType, elems ...any) Key {
-	storeKey := []any{document.StateObjectKeyHeader, t}
-	return append(storeKey, elems...)
+	return append(document.NewKeyWith(document.StateObjectKeyHeader[:], byte(t)), elems...)
 }
 
 // NewScanStateKeyWith returns a new state key with the specified state type for the scan.

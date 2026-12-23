@@ -251,9 +251,9 @@ Maintaining keys in sorted order enables efficient range queries and predictable
 
 ### Coordinator Interface
 
-Coordinator plugins integrate external services (ZooKeeper, etcd, Consul) for cluster membership, leader election, and distributed state.
+Coordinator plugins exchange messages and node states between Concord nodes through a shared transactional key-value store, such as FoundationDB.
 
-They provide synchronization and coordination primitives for Concord nodes.
+They do not provide leader election, distributed locks, or failure detection. See [Coordinator Concept](coordinator-concept.md) for the guarantees and the requirements for the store.
 
 ### Tracer Interface
 
