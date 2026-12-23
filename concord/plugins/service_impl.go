@@ -163,8 +163,26 @@ func (coord *serviceImpl) StateObjects(t coordinator.StateType) (coordinator.Res
 	if err != nil {
 		return nil, errors.Join(err, txn.Cancel())
 	}
-	err = txn.Commit()
-	return rs, err
+	defer rs.Close()
+
+	// Read the objects before the commit. A store can refuse to read after it.
+
+	objs := []coordinator.Object{}
+	for rs.Next() {
+		obj, err := rs.Object()
+		if err != nil {
+			return nil, errors.Join(err, txn.Cancel())
+		}
+		objs = append(objs, obj)
+	}
+	if err := rs.Err(); err != nil {
+		return nil, errors.Join(err, txn.Cancel())
+	}
+	if err := txn.Commit(); err != nil {
+		return nil, err
+	}
+
+	return newObjectResultSet(objs), nil
 }
 
 // notifyMessages passes the messages to the observers in clock order. It must be

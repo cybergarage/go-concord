@@ -23,6 +23,7 @@ import (
 
 	"github.com/cybergarage/go-concord/concord"
 	"github.com/cybergarage/go-concord/concord/coordinator"
+	"github.com/cybergarage/go-concord/concord/document"
 	"github.com/cybergarage/go-concord/concord/plugins"
 	"github.com/cybergarage/go-concord/concord/plugins/memdb"
 	"github.com/cybergarage/go-concord/concord/store"
@@ -189,5 +190,43 @@ func TestObserverCanPostMessage(t *testing.T) {
 	time.Sleep(2 * cycleWait)
 	if v := gotA.received(); !slices.Equal(v, []int{2}) {
 		t.Errorf("a received %v, want [2]", v)
+	}
+}
+
+// TestStateObjects checks that the state objects are readable after the transaction is closed.
+func TestStateObjects(t *testing.T) {
+	const testState = coordinator.StateType('T')
+
+	service, _ := newTestService(t, &recorder{})
+	for _, name := range []string{"a", "b"} {
+		obj, err := document.NewObjectFrom(document.NewKeyWith(name), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := service.SetStateObject(testState, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rs, err := service.StateObjects(testState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := []string{}
+	for rs.Next() {
+		obj, err := rs.Object()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var name string
+		if err := obj.Unmarshal(&name); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, name)
+	}
+	if err := rs.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"a", "b"}) {
+		t.Errorf("StateObjects() = %v, want [a b]", got)
 	}
 }
