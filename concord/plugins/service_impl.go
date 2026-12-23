@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"slices"
 	"time"
 
 	"github.com/cybergarage/go-cbor/cbor"
@@ -47,6 +48,9 @@ type serviceImpl struct {
 	*time.Ticker
 	observers []coordinator.Observer
 	*coordinator.MessageQueue
+	// position is the clock of the last mailbox record that this node has
+	// processed in a committed transaction. Records above it are unread.
+	position  cluster.Clock
 	ctx       context.Context
 	ctxCancel context.CancelFunc
 }
@@ -90,6 +94,7 @@ func NewService(opts ...ServiceOptions) (Service, error) {
 		Ticker:       time.NewTicker(time.Second),
 		observers:    make([]concord.Observer, 0),
 		MessageQueue: coordinator.NewMessageQueue(),
+		position:     cluster.NewClock(),
 		ctx:          ctx,
 		ctxCancel:    cancel,
 	}
@@ -109,10 +114,11 @@ func (coord *serviceImpl) ServiceName() string {
 
 // AddObserver adds the specified observer.
 func (coord *serviceImpl) AddObserver(newObserver coordinator.Observer) error {
-	for _, observer := range coord.observers {
-		if observer == newObserver {
-			return nil
-		}
+	coord.Lock()
+	defer coord.Unlock()
+
+	if slices.Contains(coord.observers, newObserver) {
+		return nil
 	}
 	coord.observers = append(coord.observers, newObserver)
 	return nil
@@ -161,10 +167,18 @@ func (coord *serviceImpl) StateObjects(t coordinator.StateType) (coordinator.Res
 	return rs, err
 }
 
-// nofityMessage posts the specified message to the observers.
-func (coord *serviceImpl) nofityMessage(msg coordinator.Message) {
-	for _, observer := range coord.observers {
-		observer.OnMessageReceived(msg)
+// notifyMessages passes the messages to the observers in clock order. It must be
+// called without the lock so that observers can call the coordinator.
+func (coord *serviceImpl) notifyMessages(msgs []coordinator.Message) {
+	coord.Lock()
+	observers := slices.Clone(coord.observers)
+	coord.Unlock()
+
+	for _, msg := range msgs {
+		log.Infof("RECV message: %s %s (%d)", msg.From().Host(), msg.Event().String(), msg.Clock())
+		for _, observer := range observers {
+			observer.OnMessageReceived(msg)
+		}
 	}
 }
 
@@ -176,52 +190,52 @@ func (coord *serviceImpl) getLatestMessages(txn coordinator.Transaction) (coordi
 	return rs, err
 }
 
-func (coord *serviceImpl) notifyUpdateMessages(txn coordinator.Transaction) error {
+// receiveMessages reads the mailbox records above the read position. It returns
+// the messages of the other nodes in clock order and the latest clock in the
+// mailbox. The scan is a part of the transaction, so a store which allows
+// overlapping transactions must reject the commit if the scanned range changed.
+func (coord *serviceImpl) receiveMessages(txn coordinator.Transaction) ([]coordinator.Message, cluster.Clock, error) {
+	latestClock := coord.position
+
 	rs, err := coord.getLatestMessages(txn)
 	if err != nil {
-		return err
+		return nil, latestClock, err
 	}
 	defer rs.Close()
-
-	localClock := coord.Clock()
 
 	msgs := []coordinator.Message{}
 	for rs.Next() {
 		msgObj := coordinator.NewMessageObject()
 		obj, err := rs.Object()
 		if err != nil {
-			return err
+			return nil, latestClock, err
 		}
 		err = obj.Unmarshal(msgObj)
 		if err != nil {
-			return err
+			return nil, latestClock, err
 		}
 
-		// Skip the message if the message clock is older than the local clock
-		if 0 < cluster.CompareClocks(localClock, msgObj.MsgClock) {
+		// Stop at the first message which has already been processed
+		if cluster.CompareClocks(msgObj.MsgClock, coord.position) <= 0 {
 			break
 		}
 
-		// Skip the self messages
-		if msgObj.FromHost == coord.Host() {
+		latestClock = cluster.MaxClock(latestClock, msgObj.MsgClock)
+
+		// Skip the self messages. Several nodes can share a host name.
+		if msgObj.FromID == coord.ID() {
 			continue
 		}
 
-		msg := coordinator.NewMessageFrom(msgObj)
-		msgs = append([]coordinator.Message{msg}, msgs...)
-
-		coord.SetReceivedClock(msgObj.MsgClock)
+		msgs = append(msgs, coordinator.NewMessageFrom(msgObj))
 	}
 	if err := rs.Err(); err != nil {
-		return err
+		return nil, latestClock, err
 	}
 
-	for _, msg := range msgs {
-		log.Infof("RECV message: %s %s (%d)", msg.From().Host(), msg.Event().String(), msg.Clock())
-		coord.nofityMessage(msg)
-	}
+	slices.Reverse(msgs)
 
-	return nil
+	return msgs, latestClock, nil
 }
 
 func (coord *serviceImpl) getLatestMessageClock(txn coordinator.Transaction) (cluster.Clock, error) {
@@ -259,12 +273,10 @@ func (coord *serviceImpl) PostMessage(msg coordinator.Message) error {
 }
 
 // postMessage posts the specified message to the coordinator.
-func (coord *serviceImpl) postMessage(txn coordinator.Transaction, msg coordinator.Message) error {
-	localClock := coord.IncrementClock()
-
-	obj, err := coordinator.NewMessageObjectWith(msg, coord, localClock)
+func (coord *serviceImpl) postMessage(txn coordinator.Transaction, msg coordinator.Message, clock cluster.Clock) error {
+	obj, err := coordinator.NewMessageObjectWith(msg, coord, clock)
 	if err != nil {
-		return errors.Join(err, txn.Cancel())
+		return err
 	}
 
 	objBytes, err := cbor.Marshal(obj)
@@ -274,7 +286,7 @@ func (coord *serviceImpl) postMessage(txn coordinator.Transaction, msg coordinat
 
 	log.Infof("SEND message: %s %s (%d)", obj.FromHost, msg.Event().String(), obj.MsgClock)
 
-	key := coordinator.NewMessageKeyWith(msg, localClock)
+	key := coordinator.NewMessageKeyWith(msg, clock)
 	err = txn.Set(document.NewObjectWith(key, objBytes))
 	if err != nil {
 		return err
@@ -283,9 +295,10 @@ func (coord *serviceImpl) postMessage(txn coordinator.Transaction, msg coordinat
 	return nil
 }
 
-func (coord *serviceImpl) postNodeState(txn coordinator.Transaction, node cluster.Node) error {
+func (coord *serviceImpl) postNodeState(txn coordinator.Transaction, node cluster.Node, clock cluster.Clock) error {
 	key := coordinator.NewNodeKeyWith(node)
 	obj := coordinator.NewNodeObjectWith(node)
+	obj.Clock = clock
 	objBytes, err := cbor.Marshal(obj)
 	if err != nil {
 		return err
@@ -309,7 +322,7 @@ func (coord *serviceImpl) SetNodeState(node cluster.Node) error {
 		return err
 	}
 
-	err = coord.postNodeState(txn, node)
+	err = coord.postNodeState(txn, node, node.Clock())
 	if err != nil {
 		return errors.Join(err, txn.Cancel())
 	}
@@ -369,7 +382,7 @@ func (coord *serviceImpl) ClusterState(name string) (cluster.Cluster, error) {
 }
 
 // Start starts this etcd coordinator.
-func (coord *serviceImpl) Start() error { // nolint:gocognit
+func (coord *serviceImpl) Start() error {
 	if err := coord.Store.Start(); err != nil {
 		return err
 	}
@@ -391,88 +404,24 @@ func (coord *serviceImpl) Start() error { // nolint:gocognit
 		return err
 	}
 
+	coord.Lock()
+	coord.position = clock
 	coord.SetClock(clock)
-	coord.IncrementClock()
+	coord.Unlock()
 
 	// Start coordinator worker
 
 	go func() {
-		logError := func(err error) {
-			log.Warnf("coordinator worker: %s", err)
-		}
-
-		pushPostedMessages := func(postedMsgs []coordinator.Message) {
-			for n := len(postedMsgs) - 1; 0 <= n; n-- {
-				coord.PushMessage(postedMsgs[n])
-			}
-		}
-
 		for {
 			jitter := time.Duration(rand.Intn(int(DefaultStoreScanInterval/time.Millisecond/2))) * time.Millisecond //nolint:gosec
 			select {
 			case <-time.After(DefaultStoreScanInterval + jitter):
-				var err error
-				coord.Lock()
-
-				startClock := coord.Clock()
-
-				// Start transaction
-
-				txn, err := coord.Transact()
+				msgs, err := coord.exchangeMessages()
 				if err != nil {
-					logError(err)
-					coord.Unlock()
+					log.Warnf("coordinator worker: %s", err)
 					continue
 				}
-
-				// Receive update messages and update local clock
-
-				err = coord.notifyUpdateMessages(txn)
-				if err != nil {
-					logError(errors.Join(err, txn.Cancel()))
-					coord.Unlock()
-					continue
-				}
-
-				// Post message if there is no message in the queue
-
-				postedMsgs := []coordinator.Message{}
-				msg, err := coord.PopMessage()
-				for msg != nil && err == nil {
-					err = coord.postMessage(txn, msg)
-					if err != nil {
-						coord.PushMessage(msg)
-						pushPostedMessages(postedMsgs)
-						break
-					}
-					postedMsgs = append(postedMsgs, msg)
-					msg, err = coord.PopMessage()
-				}
-
-				if err != nil && !errors.Is(err, coordinator.ErrNoMessage) {
-					logError(errors.Join(err, txn.Cancel()))
-					coord.Unlock()
-					continue
-				}
-
-				// Update node status
-
-				if 0 < cluster.CompareClocks(coord.Clock(), startClock) {
-					err := coord.postNodeState(txn, coord)
-					if err != nil {
-						logError(errors.Join(err, txn.Cancel()))
-					}
-				}
-
-				// Commit transaction
-
-				err = txn.Commit()
-				if err != nil {
-					pushPostedMessages(postedMsgs)
-					logError(err)
-				}
-
-				coord.Unlock()
+				coord.notifyMessages(msgs)
 			case <-coord.ctx.Done():
 				return
 			}
@@ -480,6 +429,73 @@ func (coord *serviceImpl) Start() error { // nolint:gocognit
 	}()
 
 	return nil
+}
+
+// exchangeMessages receives the unread messages and posts the queued messages in
+// one transaction. The read position only moves when the commit succeeds. When
+// it fails, the unread messages are read again and the queued messages are
+// posted again in the next cycle, so the delivery is at least once if the store
+// reports an error for a transaction that it has applied.
+func (coord *serviceImpl) exchangeMessages() ([]coordinator.Message, error) {
+	coord.Lock()
+	defer coord.Unlock()
+
+	txn, err := coord.Transact()
+	if err != nil {
+		return nil, err
+	}
+
+	receivedMsgs, clock, err := coord.receiveMessages(txn)
+	if err != nil {
+		return nil, errors.Join(err, txn.Cancel())
+	}
+
+	// Post the queued messages after the latest message in the mailbox
+
+	postedMsgs := []coordinator.Message{}
+	requeue := func() {
+		for _, msg := range slices.Backward(postedMsgs) {
+			coord.PushMessage(msg)
+		}
+	}
+
+	for {
+		msg, err := coord.PopMessage()
+		if errors.Is(err, coordinator.ErrNoMessage) {
+			break
+		}
+		if err != nil {
+			requeue()
+			return nil, errors.Join(err, txn.Cancel())
+		}
+		postedMsgs = append(postedMsgs, msg)
+		clock += cluster.ClockDiffrent
+		if err := coord.postMessage(txn, msg, clock); err != nil {
+			requeue()
+			return nil, errors.Join(err, txn.Cancel())
+		}
+	}
+
+	// Update node status
+
+	if clock != coord.position {
+		if err := coord.postNodeState(txn, coord, clock); err != nil {
+			requeue()
+			return nil, errors.Join(err, txn.Cancel())
+		}
+	}
+
+	if err := txn.Commit(); err != nil {
+		requeue()
+		return nil, err
+	}
+
+	if clock != coord.position {
+		coord.position = clock
+		coord.SetClock(clock)
+	}
+
+	return receivedMsgs, nil
 }
 
 // Stop stops this etcd coordinator.
